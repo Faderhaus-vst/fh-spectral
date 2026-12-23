@@ -15,7 +15,9 @@
 
 #include "FhPro.h"
 #include "SpectralDsp.h"
+#include "FhSmooth.h"
 #include <functional>
+#include <memory>
 #include <vector>
 
 namespace spectral
@@ -143,8 +145,6 @@ namespace spui
             : params (p), meter (m), sampleRate (std::move (rate)),
               thrDown (p, "thrDown"), thrUp (p, "thrUp"), lo (p, "lo"), hi (p, "hi"), view (p, "view")
         {
-            in.fill (-120.0f);
-            out.fill (-120.0f);
             for (int i = 0; i < SpectralDsp::eqNodes; ++i)
             {
                 nodes.push_back (std::make_unique<pro::ParamRef> (p, spectral::eqId ("sc", i)));
@@ -161,7 +161,29 @@ namespace spui
             return m;
         }
 
-        /** 30 Hz: Spektrum und Regelung vom DSP holen (ohne neue Rahmen langsam ausblenden). */
+        /** Je Bild: Spektrum vom DSP holen und weich nachführen (ohne neue Rahmen ausblenden). */
+        void pullSpectrum (double dt, bool immediate)
+        {
+            const unsigned frames = meter.frames.load();
+            if (frames != lastSpecFrames || immediate)
+            {
+                lastSpecFrames = frames;
+                in.feed ([this] (int p) { return meter.specIn[(size_t) p].load(); }, 1.4f);
+                out.feed ([this] (int p) { return meter.specOut[(size_t) p].load(); }, 1.4f);
+            }
+            else if (frozen)
+                return;   // Vorschaubild: Demo-Signal stehen lassen
+            if (immediate)
+            {
+                in.snap();
+                out.snap();
+                return;
+            }
+            in.advance (dt, 30.0f, 90.0f);
+            out.advance (dt, 30.0f, 90.0f);
+        }
+
+        /** 30 Hz: Regelung vom DSP holen. */
         void pull (bool immediate)
         {
             const unsigned frames = meter.frames.load();
@@ -169,17 +191,6 @@ namespace spui
             lastFrames = frames;
             if (! fresh && ! immediate && frozen)
                 return;   // Vorschaubild: Demo-Signal stehen lassen
-            const auto follow = [&] (float& shown, float target)
-            {
-                if (! fresh && ! immediate)
-                    target = juce::jmax (-130.0f, shown - 3.0f);
-                shown = immediate ? target : (target > shown ? shown + (target - shown) * 0.7f : shown + (target - shown) * 0.35f);
-            };
-            for (int p = 0; p < SpectralDsp::specPoints; ++p)
-            {
-                follow (in[(size_t) p], meter.specIn[(size_t) p].load());
-                follow (out[(size_t) p], meter.specOut[(size_t) p].load());
-            }
             bands = juce::jlimit (2, SpectralDsp::maxBands, meter.bands.load());
             for (int b = 0; b < SpectralDsp::maxBands; ++b)
                 gain[(size_t) b] = fresh || immediate ? meter.gain[(size_t) b].load() : gain[(size_t) b] * 0.8f;
@@ -250,13 +261,15 @@ namespace spui
                     g.reduceClipRegion (juce::Rectangle<int> (14, 38, 932, 158));
                     juce::Path inP, outP;
                     inP.startNewSubPath (14.0f, 196.0f);
-                    for (int i = 0; i < SpectralDsp::specPoints; ++i)
+                    std::vector<juce::Point<float>> pts ((size_t) SpectralDsp::specPoints);
+                    const auto add = [&] (juce::Path& path, const pb::smooth::SmoothValues& v, bool startNew)
                     {
-                        const float x = X (SpectralDsp::specPointHz (i));
-                        inP.lineTo (x, juce::jmin (196.0f, Y (in[(size_t) i])));
-                        const float yo = juce::jmin (196.0f, Y (out[(size_t) i]));
-                        if (i == 0) outP.startNewSubPath (x, yo); else outP.lineTo (x, yo);
-                    }
+                        for (int i = 0; i < SpectralDsp::specPoints; ++i)
+                            pts[(size_t) i] = { X (SpectralDsp::specPointHz (i)), juce::jmin (196.0f, Y (v[(size_t) i])) };
+                        pb::smooth::addCurve (path, pts, startNew);
+                    };
+                    add (inP, in, false);
+                    add (outP, out, true);
                     inP.lineTo (946.0f, 196.0f);
                     inP.closeSubPath();
                     g.setColour (look.dark ? juce::Colour (170, 178, 190).withAlpha (0.14f) : juce::Colour (80, 88, 100).withAlpha (0.10f));
@@ -616,10 +629,10 @@ namespace spui
         std::function<double()> sampleRate;
         pro::ParamRef thrDown, thrUp, lo, hi, view;
         std::vector<std::unique_ptr<pro::ParamRef>> nodes;   // sc1, eq1, sc2, eq2 ...
-        std::array<float, SpectralDsp::specPoints> in {}, out {};
+        pb::smooth::SmoothValues in { SpectralDsp::specPoints, -130.0f }, out { SpectralDsp::specPoints, -130.0f };
         std::array<float, SpectralDsp::maxBands> gain {};
         int bands = 32;
-        unsigned lastFrames = 0;
+        unsigned lastFrames = 0, lastSpecFrames = 0;
         int hot = none, drag = none;
         float startValue = 0.0f;
     };
@@ -677,9 +690,17 @@ namespace spui
             setFooterItems ({ { "detect", {} }, { "stereo", {} }, { "bands", {} }, { "mix", {} }, { "output", {} } });
             setHintKey ("hint.drag");
             if (demo)
+            {
                 display.pull (true);
+                display.pullSpectrum (0.0, true);
+            }
             layoutContent();
             tick();
+            clock = std::make_unique<pb::smooth::FrameClock> (display, [this] (double dt)
+            {
+                display.pullSpectrum (dt, false);
+                display.repaint (0, 0, designW, 200);
+            });
         }
 
     protected:
@@ -772,5 +793,6 @@ namespace spui
         pro::RingKnob thrDown;
         pro::Knob ratioDown, depth, thrUp, ratioUp, range;
         pro::ArcSlider attack, release, knee, tilt, mask;
+        std::unique_ptr<pb::smooth::FrameClock> clock;   // zuletzt: wird zuerst gelöscht
     };
 }

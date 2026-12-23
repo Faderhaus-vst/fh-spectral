@@ -1,4 +1,5 @@
 #include "SpectralDsp.h"
+#include "FhSmooth.h"
 
 using namespace juce;
 
@@ -608,15 +609,14 @@ void SpectralDsp::processFrame (const Settings& s)
     }
     meter.units.store (units, std::memory_order_relaxed);
 
-    const auto spectrumAt = [&] (int k, float t, float& in, float& out)
+    const auto spectrumAt = [&] (int k, float& in, float& out)
     {
         for (int u = 0; u < units; ++u)
         {
             const auto& p = power[(size_t) u];
             const auto& g = gainLin[(size_t) u];
-            const float p0 = p[(size_t) k] * (1.0f - t), p1 = t > 0.0f ? p[(size_t) (k + 1)] * t : 0.0f;
-            in += p0 + p1;
-            out += p0 * g[(size_t) k] * g[(size_t) k] + (t > 0.0f ? p1 * g[(size_t) (k + 1)] * g[(size_t) (k + 1)] : 0.0f);
+            in += p[(size_t) k];
+            out += p[(size_t) k] * g[(size_t) k] * g[(size_t) k];
         }
     };
     for (int p = 0; p < specPoints; ++p)
@@ -624,14 +624,25 @@ void SpectralDsp::processFrame (const Settings& s)
         float in = 0.0f, out = 0.0f;
         if (const float pos = specPos[(size_t) p]; pos >= 0.0f)
         {
+            // weiche Kurve durch die vier Nachbar-Bins (in dB), keine Ecken im Bass
             const int k = (int) pos;
-            spectrumAt (k, pos - (float) k, in, out);
+            float bi[4], bo[4];
+            for (int j = 0; j < 4; ++j)
+            {
+                float pi = 0.0f, po = 0.0f;
+                spectrumAt (jlimit (0, numBins - 1, k - 1 + j), pi, po);
+                bi[j] = 10.0f * std::log10 (pi + 1.0e-15f);
+                bo[j] = 10.0f * std::log10 (po + 1.0e-15f);
+            }
+            const float at = 1.0f + pos - (float) k;
+            in = std::pow (10.0f, 0.1f * pb::smooth::cubicAt (bi, 4, at));
+            out = std::pow (10.0f, 0.1f * pb::smooth::cubicAt (bo, 4, at));
         }
         else
             for (int k = specLo[(size_t) p]; k <= specHi[(size_t) p]; ++k)
             {
                 float bi = 0.0f, bo = 0.0f;
-                spectrumAt (k, 0.0f, bi, bo);
+                spectrumAt (k, bi, bo);
                 in = jmax (in, bi);
                 out = jmax (out, bo);
             }
